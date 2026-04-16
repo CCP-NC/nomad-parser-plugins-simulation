@@ -120,6 +120,12 @@ quantumespresso_schema_package = EntryPoint(
     module='nomad_simulation_parsers.schema_packages.quantumespresso.common',
 )
 
+castep_schema_package = EntryPoint(
+    name='CASTEPSchemaPackage',
+    description='Schema package for CASTEP.',
+    module='nomad_simulation_parsers.schema_packages.castep',
+)
+
 vasp_schema_package = EntryPoint(
     name='VASPSchemaPackage',
     description='Schema package for VASP.',

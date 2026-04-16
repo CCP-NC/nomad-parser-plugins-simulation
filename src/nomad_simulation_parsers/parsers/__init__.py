@@ -273,6 +273,19 @@ wannier90_parser = Wannier90ParserEntryPoint(
     code_category='Atomistic code',
 )
 
+castep_parser = EntryPoint(
+    name='parsers/castep',
+    aliases=['parsers/castep'],
+    description='NOMAD parser for CASTEP.',
+    parser_class_name='nomad_simulation_parsers.parsers.castep.parser.CASTEPParser',
+    python_package='nomad_simulation_parsers',
+    mainfile_contents_re=r'\|\s*Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP',
+    mainfile_name_re=r'.*\.castep$',
+    code_name='CASTEP',
+    code_homepage='http://www.castep.org/',
+    code_category='Atomistic code',
+)
+
 yambo_parser = EntryPoint(
     name='parsers/yambo',
     aliases=['parsers/yambo'],

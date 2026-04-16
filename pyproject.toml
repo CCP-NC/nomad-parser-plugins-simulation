@@ -41,6 +41,7 @@ dependencies = [
     "mdanalysis>=2.8.0,<3.0.0 ; python_full_version >= '3.10'",
     "mdanalysis<2.8 ; python_full_version < '3.10'",
     "panedr>=0.2",
+    "castep-outputs>=0.2.0",
     # issue with reading nc file in 1.7.3: https://github.com/Unidata/netcdf4-python/issues/1438
     "netcdf4<=1.7.2",
 ]
@@ -157,6 +158,8 @@ abinit_parser = "nomad_simulation_parsers.parsers:abinit_parser"
 abinit_schema_package = "nomad_simulation_parsers.schema_packages:abinit_schema_package"
 ams_parser = "nomad_simulation_parsers.parsers:ams_parser"
 ams_schema_package = "nomad_simulation_parsers.schema_packages:ams_schema_package"
+castep_parser = "nomad_simulation_parsers.parsers:castep_parser"
+castep_schema_package = "nomad_simulation_parsers.schema_packages:castep_schema_package"
 crystal_parser = "nomad_simulation_parsers.parsers:crystal_parser"
 crystal_schema_package = "nomad_simulation_parsers.schema_packages:crystal_schema_package"
 exciting_parser = "nomad_simulation_parsers.parsers:exciting_parser"
