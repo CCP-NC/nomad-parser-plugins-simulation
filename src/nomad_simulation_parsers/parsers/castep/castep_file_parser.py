@@ -21,6 +21,8 @@ from nomad_simulations.schema_packages.workflow.single_point import \
     SinglePointMethod
 from structlog.stdlib import BoundLogger
 
+from .auxiliary_parsers import parse_auxiliary_files
+
 LOGGER = get_logger(__name__)
 
 # Maps castep_outputs XC functional name → list of LibXC canonical labels
@@ -80,7 +82,8 @@ def _extract_version_from_mainfile(mainfile: str) -> str | None:
         with open(mainfile, encoding='utf-8', errors='replace') as fh:
             for line in fh:
                 m = re.search(
-                    r'Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP\s+version\s+([\d\.]+)',
+                    r'Welcome to\s+(?:Academic Release|Materials Studio)\s+'
+                    r'CASTEP\s+version\s+([\d\.]+)',
                     line,
                 )
                 if m:
@@ -308,6 +311,9 @@ class CastepArchiveWriter(ArchiveWriter):
             # Single point or geometry optimization: one Outputs section
             out = _build_outputs_single(data, model_system, dft)
             simulation.outputs.append(out)
+
+        # --- Auxiliary CASTEP files with matching stem (e.g. .bands, .param, .md)
+        parse_auxiliary_files(self.mainfile, simulation, logger)
 
         self.archive.data = simulation
 

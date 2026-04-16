@@ -1,7 +1,8 @@
-import numpy as np
 import pytest
 from nomad.datamodel import EntryArchive
 from nomad.utils import get_logger
+from nomad_simulations.schema_packages.numerical_settings import \
+    NumericalSettings
 from pytest import approx
 
 from nomad_simulation_parsers.parsers.castep.parser import CASTEPParser
@@ -148,3 +149,49 @@ def test_md_workflow():
     archive = _parse('tests/data/castep/si8-md.castep')
     assert archive.workflow2 is not None
     assert archive.workflow2.m_def.name == 'MolecularDynamics'
+
+
+# ---------------------------------------------------------------------------
+# Auxiliary-file parsing via matching stem test.*
+# ---------------------------------------------------------------------------
+
+
+def test_aux_bands_parsed():
+    archive = _parse('tests/data/castep/test.castep')
+    out0 = archive.data.outputs[0]
+    assert len(out0.electronic_band_structures) >= 1
+    bs = out0.electronic_band_structures[0]
+    assert bs.value is not None
+    assert bs.value.shape[0] >= 1
+    assert bs.value.shape[1] >= 1
+
+
+def test_aux_param_cutoff_energy():
+    archive = _parse('tests/data/castep/test.castep')
+    dft = archive.data.model_method[0]
+    cutoff_settings = [
+        setting
+        for setting in dft.numerical_settings
+        if isinstance(setting, NumericalSettings)
+        and isinstance(setting.name, str)
+        and setting.name.startswith('cut_off_energy=')
+    ]
+    assert cutoff_settings
+    assert '500' in cutoff_settings[0].name
+    assert 'eV' in cutoff_settings[0].name
+
+
+def test_aux_md_replaces_outputs_with_trajectory():
+    archive = _parse('tests/data/castep/test.castep')
+    # test.md contains two frames; these should replace sparse .castep outputs.
+    assert len(archive.data.outputs) == 2
+    out0 = archive.data.outputs[0]
+    assert out0.model_system_ref is not None
+    assert out0.model_system_ref.positions is not None
+    assert out0.model_system_ref.positions.shape[1] == 3
+
+
+def test_missing_auxiliary_files_do_not_break_base_parsing():
+    archive = _parse('tests/data/castep/si8-md.castep')
+    # No matching auxiliary files in this directory for si8-md.*, keep base behavior.
+    assert len(archive.data.outputs) == 3

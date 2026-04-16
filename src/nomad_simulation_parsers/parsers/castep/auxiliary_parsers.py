@@ -1,0 +1,270 @@
+import os
+from typing import Any
+
+import numpy as np
+from castep_outputs import (parse_bands_file, parse_cell_param_file,
+                            parse_elastic_file, parse_md_geom_file,
+                            parse_phonon_file)
+from nomad.units import ureg
+from nomad_simulations.schema_packages.model_method import DFT
+from nomad_simulations.schema_packages.model_system import (AtomsState,
+                                                            ModelSystem)
+from nomad_simulations.schema_packages.numerical_settings import \
+    NumericalSettings
+from nomad_simulations.schema_packages.outputs import (Outputs, TotalEnergy,
+                                                       TotalForce,
+                                                       TrajectoryOutputs)
+from nomad_simulations.schema_packages.properties import (
+    ElectronicBandStructure, Permittivity, Temperature)
+from structlog.stdlib import BoundLogger
+
+_EV_TO_INV_CM = 1.239841984e-4
+_AU_TEMP_TO_K = 315775.024804
+_VALUE_UNIT_PAIR_LENGTH = 2
+
+
+def _flatten_first(value: Any) -> Any:
+    current = value
+    while isinstance(current, list | tuple) and len(current) == 1:
+        current = current[0]
+    return current
+
+
+def _ensure_output(simulation) -> Outputs:
+    if not simulation.outputs:
+        simulation.outputs.append(Outputs())
+    return simulation.outputs[0]
+
+
+def _get_primary_dft(simulation) -> DFT | None:
+    if not simulation.model_method:
+        return None
+    method = simulation.model_method[0]
+    return method if isinstance(method, DFT) else None
+
+
+def _parse_bands(path: str, simulation, logger: BoundLogger) -> None:
+    bands_info = parse_bands_file(path)
+    bands = bands_info.get('bands', [])
+    if not bands:
+        return
+
+    has_up = all('band_up' in b for b in bands)
+    has_down = all('band_down' in b for b in bands)
+    out = _ensure_output(simulation)
+
+    if has_up and has_down:
+        up = np.array([b['band_up'] for b in bands], dtype=float)
+        down = np.array([b['band_down'] for b in bands], dtype=float)
+        channels = [(0, up), (1, down)]
+    else:
+        values = np.array([b['band'] for b in bands], dtype=float)
+        channels = [(0, values)]
+
+    for spin_channel, values in channels:
+        if values.size == 0:
+            continue
+        sec_bs = ElectronicBandStructure()
+        sec_bs.spin_channel = spin_channel
+        sec_bs.n_levels = values.shape[-1]
+        sec_bs.value = (values * ureg.eV).to('joule')
+        out.electronic_band_structures.append(sec_bs)
+
+
+def _parse_cell(path: str, simulation, logger: BoundLogger) -> None:
+    data = parse_cell_param_file(path)
+    if not data:
+        return
+    cell = data[0]
+
+    if not simulation.model_system:
+        return
+
+    model_system = simulation.model_system[0]
+    lattice = cell.get('lattice_cart', {})
+    lattice_data = np.array(lattice.get('data', []), dtype=float)
+    positions = cell.get('positions_frac', {})
+
+    if lattice_data.size and positions:
+        sorted_items = sorted(positions.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+        frac = np.array([item[1]['pos'] for item in sorted_items], dtype=float)
+        labels = [item[0][0] for item in sorted_items]
+        cart = frac @ lattice_data
+
+        if model_system.positions is None:
+            model_system.positions = cart * ureg.angstrom
+        if model_system.lattice_vectors is None:
+            model_system.lattice_vectors = lattice_data * ureg.angstrom
+        if not model_system.particle_states:
+            for label in labels:
+                model_system.particle_states.append(AtomsState(chemical_symbol=label))
+
+
+def _parse_param(path: str, simulation, logger: BoundLogger) -> None:
+    data = parse_cell_param_file(path)
+    if not data:
+        return
+    param = data[0]
+    dft = _get_primary_dft(simulation)
+    if dft is None:
+        return
+
+    cutoff = param.get('cut_off_energy')
+    if isinstance(cutoff, tuple) and len(cutoff) == _VALUE_UNIT_PAIR_LENGTH:
+        value, unit = cutoff
+        sec_cutoff = NumericalSettings()
+        sec_cutoff.name = f'cut_off_energy={value} {unit}'
+        dft.numerical_settings.append(sec_cutoff)
+
+
+def _parse_geom(path: str, simulation, logger: BoundLogger) -> None:
+    frames = parse_md_geom_file(path)
+    if not frames:
+        return
+
+    dft = _get_primary_dft(simulation)
+    simulation.outputs = []
+
+    for step, frame in enumerate(frames):
+        ions = frame.get('ions', {})
+        if not ions:
+            continue
+
+        sorted_ions = sorted(ions.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+        labels = [atom_key[0] for atom_key, _ in sorted_ions]
+        positions = np.array(
+            [
+                atom_data.get('position', atom_data.get('R'))
+                for _k, atom_data in sorted_ions
+            ],
+            dtype=float,
+        )
+        forces = np.array(
+            [
+                atom_data.get('force', atom_data.get('F'))
+                for _k, atom_data in sorted_ions
+            ],
+            dtype=float,
+        )
+        velocities = np.array(
+            [
+                atom_data.get('velocity', atom_data.get('V'))
+                for _k, atom_data in sorted_ions
+            ],
+            dtype=float,
+        )
+
+        sec_system = ModelSystem()
+        for label in labels:
+            sec_system.particle_states.append(AtomsState(chemical_symbol=label))
+        sec_system.positions = positions * ureg.bohr
+        sec_system.velocities = velocities * (ureg.bohr / ureg.atomic_unit_of_time)
+        lattice = _flatten_first(frame.get('lattice_vectors', []))
+        if lattice:
+            sec_system.lattice_vectors = np.array(lattice, dtype=float) * ureg.bohr
+        simulation.model_system.append(sec_system)
+
+        sec_out = TrajectoryOutputs()
+        sec_out.step = step
+        sec_out.model_system_ref = sec_system
+        if dft is not None:
+            sec_out.model_method_ref = dft
+
+        time = frame.get('time')
+        if time is not None:
+            sec_out.time = float(time) * ureg.picosecond
+
+        energy_tuple = _flatten_first(frame.get('energy', []))
+        if isinstance(energy_tuple, list | tuple):
+            energy_values = list(energy_tuple)
+            if energy_values:
+                energy = (
+                    energy_values[1] if len(energy_values) > 1 else energy_values[0]
+                )
+                sec_energy = TotalEnergy()
+                sec_energy.value = (float(energy) * ureg.hartree).to('joule')
+                sec_out.total_energies.append(sec_energy)
+
+        if forces.size:
+            sec_force = TotalForce()
+            sec_force.value = (forces * ureg.hartree / ureg.bohr).to('N')
+            sec_out.total_forces.append(sec_force)
+
+        temperature = _flatten_first(frame.get('temperature', []))
+        if isinstance(temperature, list | tuple) and temperature:
+            sec_temperature = Temperature()
+            sec_temperature.value = float(temperature[0]) * _AU_TEMP_TO_K * ureg.kelvin
+            sec_out.temperatures.append(sec_temperature)
+
+        simulation.outputs.append(sec_out)
+
+
+def _parse_phonon(path: str, simulation, logger: BoundLogger) -> None:
+    phonon = parse_phonon_file(path)
+    qpts = phonon.get('qpts', [])
+    if not qpts:
+        return
+
+    freqs = np.array([q.get('eigenvalues', []) for q in qpts], dtype=float)
+    if freqs.size == 0:
+        return
+
+    out = _ensure_output(simulation)
+    sec_bs = ElectronicBandStructure()
+    sec_bs.n_levels = freqs.shape[-1]
+    sec_bs.spin_channel = 0
+    sec_bs.value = (freqs * _EV_TO_INV_CM * ureg.eV).to('joule')
+    out.electronic_band_structures.append(sec_bs)
+
+
+def _parse_elastic(path: str, simulation, logger: BoundLogger) -> None:
+    elastic = parse_elastic_file(path)
+    out = _ensure_output(simulation)
+
+    for key in ('optical_permittivity', 'static_permittivity', 'permittivity'):
+        data = elastic.get(key)
+        if not isinstance(data, dict):
+            continue
+        tensor = np.array(data.get('val', []), dtype=float)
+        if tensor.shape == (3, 3):
+            sec_perm = Permittivity()
+            sec_perm.value = tensor
+            out.permittivities.append(sec_perm)
+
+
+def parse_auxiliary_files(mainfile: str, simulation, logger: BoundLogger) -> set[str]:
+    stem, _ = os.path.splitext(mainfile)
+    parsed: set[str] = set()
+
+    parsers = (
+        ('bands', _parse_bands),
+        ('cell', _parse_cell),
+        ('param', _parse_param),
+        ('geom', _parse_geom),
+        ('md', _parse_geom),
+        ('phonon', _parse_phonon),
+        ('elastic', _parse_elastic),
+    )
+
+    has_geom = False
+    for ext, parser in parsers:
+        if ext == 'md' and has_geom:
+            continue
+
+        aux_path = f'{stem}.{ext}'
+        if not os.path.isfile(aux_path):
+            continue
+
+        try:
+            parser(aux_path, simulation, logger)
+            parsed.add(ext)
+            if ext == 'geom':
+                has_geom = True
+        except Exception as exc:
+            logger.warning(
+                'Failed to parse CASTEP auxiliary file',
+                auxiliary_file=aux_path,
+                exc_info=exc,
+            )
+
+    return parsed

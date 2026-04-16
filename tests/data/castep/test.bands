@@ -1,0 +1,26 @@
+Number of k-points    2
+Number of spin components 1
+Number of electrons  300
+Number of eigenvalues    3
+Fermi energy (in atomic units)     0.323077
+Unit cell vectors
+   11.932676    0.000000    0.000000
+    0.000000   11.932676    0.000000
+    0.000000    0.000000   11.932676
+K-point     1 -0.37500000 -0.37500000 -0.37500000  0.03125000
+Spin component 1
+   -2.56339233
+   -2.56319008
+   -2.56264930
+   -2.56339233
+   -2.56319008
+   -2.56264930
+K-point     2 -0.37500000 -0.37500000 -0.12500000  0.03125000
+Spin component 1
+   -2.56369745
+   -2.56331049
+   -2.56254000
+Spin component 2
+   2.56369745
+   2.56331049
+   2.56254000
