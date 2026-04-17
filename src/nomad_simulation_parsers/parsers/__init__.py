@@ -279,7 +279,9 @@ castep_parser = EntryPoint(
     description='NOMAD parser for CASTEP.',
     parser_class_name='nomad_simulation_parsers.parsers.castep.parser.CASTEPParser',
     python_package='nomad_simulation_parsers',
-    mainfile_contents_re=r'\|\s*Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP',
+    mainfile_contents_re=(
+        r'\|\s*Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP'
+    ),
     mainfile_name_re=r'.*\.castep$',
     code_name='CASTEP',
     code_homepage='http://www.castep.org/',

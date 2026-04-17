@@ -6,11 +6,10 @@ from castep_outputs import (parse_bands_file, parse_cell_param_file,
                             parse_elastic_file, parse_md_geom_file,
                             parse_phonon_file)
 from nomad.units import ureg
+from nomad_simulations.schema_packages.basis_set import PlaneWaveBasisSet
 from nomad_simulations.schema_packages.model_method import DFT
 from nomad_simulations.schema_packages.model_system import (AtomsState,
                                                             ModelSystem)
-from nomad_simulations.schema_packages.numerical_settings import \
-    NumericalSettings
 from nomad_simulations.schema_packages.outputs import (Outputs, TotalEnergy,
                                                        TotalForce,
                                                        TrajectoryOutputs)
@@ -112,9 +111,17 @@ def _parse_param(path: str, simulation, logger: BoundLogger) -> None:
     cutoff = param.get('cut_off_energy')
     if isinstance(cutoff, tuple) and len(cutoff) == _VALUE_UNIT_PAIR_LENGTH:
         value, unit = cutoff
-        sec_cutoff = NumericalSettings()
-        sec_cutoff.name = f'cut_off_energy={value} {unit}'
-        dft.numerical_settings.append(sec_cutoff)
+        # Look for an existing PlaneWaveBasisSet to update, or add a new one.
+        existing_pw = next(
+            (s for s in dft.numerical_settings if isinstance(s, PlaneWaveBasisSet)),
+            None,
+        )
+        if existing_pw is not None:
+            existing_pw.cutoff_energy = float(value) * ureg(unit)
+        else:
+            pw = PlaneWaveBasisSet()
+            pw.cutoff_energy = float(value) * ureg(unit)
+            dft.numerical_settings.append(pw)
 
 
 def _parse_geom(path: str, simulation, logger: BoundLogger) -> None:

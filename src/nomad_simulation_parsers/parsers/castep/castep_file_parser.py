@@ -7,16 +7,21 @@ from castep_outputs.parsers.castep_file_parser import Filters
 from nomad.parsing.file_parser import ArchiveWriter
 from nomad.units import ureg
 from nomad.utils import get_logger
+from nomad_simulations.schema_packages.basis_set import (KMesh,
+                                                         PlaneWaveBasisSet)
 from nomad_simulations.schema_packages.general import Program, Simulation
 from nomad_simulations.schema_packages.model_method import (DFT, XCComponent,
                                                             XCFunctional)
 from nomad_simulations.schema_packages.model_system import (
     AlternativeRepresentation, AtomsState, ModelSystem)
-from nomad_simulations.schema_packages.outputs import (Outputs, SCFSteps,
+from nomad_simulations.schema_packages.outputs import (ElectronicEigenvalues,
+                                                       Outputs, SCFSteps,
                                                        TotalEnergy, TotalForce)
-from nomad_simulations.schema_packages.workflow import (GeometryOptimization,
-                                                        MolecularDynamics,
-                                                        SinglePoint)
+from nomad_simulations.schema_packages.workflow import (
+    EnergyConvergenceTarget, ForceConvergenceTarget, GeometryOptimization,
+    MolecularDynamics, SinglePoint)
+from nomad_simulations.schema_packages.workflow.geometry_optimization import \
+    GeometryOptimizationMethod
 from nomad_simulations.schema_packages.workflow.single_point import \
     SinglePointMethod
 from structlog.stdlib import BoundLogger
@@ -145,6 +150,27 @@ def _build_method(data: dict[str, Any]) -> DFT:
     elif xc_name:
         LOGGER.warning(f'Unknown CASTEP XC functional: {xc_name!r}')
 
+    # Numerical settings: plane-wave cutoff and k-point mesh
+    basis_set = options.get('basis set', {})
+    cutoff_pair = basis_set.get('plane wave basis set cut-off')
+    if cutoff_pair and isinstance(cutoff_pair, (list, tuple)):
+        pw = PlaneWaveBasisSet()
+        pw.cutoff_energy = float(cutoff_pair[0]) * ureg.eV
+        dft.numerical_settings.append(pw)
+
+    kpoints = data.get('k-points', {})
+    mp_grid = kpoints.get('kpoint_mp_grid')
+    if mp_grid:
+        km = KMesh()
+        km.grid = list(mp_grid)
+        mp_offset = kpoints.get('kpoint_mp_offset')
+        if mp_offset:
+            km.offset = list(mp_offset)
+        n_kpts = kpoints.get('num_kpoints')
+        if n_kpts:
+            km.n_points = int(n_kpts)
+        dft.numerical_settings.append(km)
+
     return dft
 
 
@@ -156,6 +182,19 @@ def _forces_to_array(
     sorted_items = sorted(forces_dict.items(), key=lambda kv: (kv[0][0], kv[0][1]))
     arr = np.array([list(f) for _key, f in sorted_items], dtype=float)
     return arr
+
+
+def _last_fermi_energy(scf_blocks: list[list[dict[str, Any]]]) -> float | None:
+    """Return the Fermi energy (eV) from the last SCF step of the last block."""
+    if not scf_blocks:
+        return None
+    last_block = scf_blocks[-1]
+    if not last_block:
+        return None
+    fermi = last_block[-1].get('fermi_energy')
+    if fermi is not None and fermi != 0.0:
+        return float(fermi)
+    return None
 
 
 def _build_outputs_single(
@@ -187,12 +226,35 @@ def _build_outputs_single(
         out.scf_steps = scf
 
     # Final total energy (use free_energy as the primary total energy)
-    energies = data.get('energies', {})
+    energies = data.get('energies', {}) or {}
     free_energies = energies.get('free_energy', [])
     if free_energies:
         te = TotalEnergy()
         te.value = free_energies[-1] * ureg.eV
+        te.type = 'free'
         out.total_energies.append(te)
+
+    # Additional energy types: final_energy (electronic) and est_0K
+    final_energies = energies.get('final_energy', [])
+    if final_energies:
+        te = TotalEnergy()
+        te.value = final_energies[-1] * ureg.eV
+        te.type = 'electronic'
+        out.total_energies.append(te)
+    est_0k = energies.get('est_0K', [])
+    if est_0k:
+        te = TotalEnergy()
+        te.value = est_0k[-1] * ureg.eV
+        te.type = 'total0'
+        out.total_energies.append(te)
+
+    # Fermi energy from last SCF step → ElectronicEigenvalues
+    fermi_ev = _last_fermi_energy(scf_blocks)
+    if fermi_ev is not None:
+        ee = ElectronicEigenvalues()
+        ee.value = np.zeros((1, 0)) * ureg.eV  # no per-k eigenvalues from mainfile
+        ee.highest_occupied = fermi_ev * ureg.eV
+        out.electronic_eigenvalues.append(ee)
 
     # Forces
     forces = data.get('forces', {})
@@ -240,7 +302,24 @@ def _build_outputs_md_step(
     if pot_e is not None:
         te = TotalEnergy()
         te.value = pot_e * ureg.eV
+        te.type = 'potential'
         out.total_energies.append(te)
+
+    kin_e = md_step.get('kinetic_energy')
+    if kin_e is not None:
+        te = TotalEnergy()
+        te.value = kin_e * ureg.eV
+        te.type = 'kinetic'
+        out.total_energies.append(te)
+
+    # Fermi energy from SCF block for this step
+    if scf_block:
+        fermi_ev = _last_fermi_energy([scf_block])
+        if fermi_ev is not None:
+            ee = ElectronicEigenvalues()
+            ee.value = np.zeros((1, 0)) * ureg.eV
+            ee.highest_occupied = fermi_ev * ureg.eV
+            out.electronic_eigenvalues.append(ee)
 
     # Forces for this MD step
     md_forces = md_step.get('forces', {})
@@ -319,9 +398,54 @@ class CastepArchiveWriter(ArchiveWriter):
 
         # --- Workflow ---
         method = _SAMPLING_METHOD_MAP.get(calc_type, 'SinglePoint')
+        conv_targets = _build_convergence_targets(data)
         if method == 'SinglePoint':
-            self.archive.workflow2 = SinglePoint(method=SinglePointMethod())
+            sp_method = SinglePointMethod()
+            if conv_targets:
+                sp_method.convergence_targets = conv_targets
+            wf = SinglePoint()
+            wf.method = sp_method
+            self.archive.workflow2 = wf
         elif method == 'GeometryOptimization':
-            self.archive.workflow2 = GeometryOptimization()
+            go_method = GeometryOptimizationMethod()
+            if conv_targets:
+                go_method.convergence_targets = conv_targets
+            wf = GeometryOptimization()
+            wf.method = go_method
+            self.archive.workflow2 = wf
         elif method == 'MolecularDynamics':
             self.archive.workflow2 = MolecularDynamics()
+
+
+def _build_convergence_targets(
+    data: dict[str, Any],
+) -> list:
+    """Extract SCF / geometry convergence thresholds from CASTEP options."""
+    targets: list = []
+    options = data.get('options', {})
+    elec_min = options.get('electronic minimization', {})
+    md_opts = options.get('molecular dynamics', {})
+
+    # Energy convergence: "total energy / atom convergence tol." or MD variant
+    energy_tol = elec_min.get('total energy / atom convergence tol.') or md_opts.get(
+        'MD SCF energy / atom convergence tol.'
+    )
+    if isinstance(energy_tol, (list, tuple)):
+        targets.append(
+            EnergyConvergenceTarget(
+                threshold=float(energy_tol[0]) * ureg.eV,
+                threshold_type='absolute',
+            )
+        )
+
+    # Force convergence: "max force / atom convergence tol."
+    force_tol = elec_min.get('max force / atom convergence tol.')
+    if isinstance(force_tol, (list, tuple)):
+        targets.append(
+            ForceConvergenceTarget(
+                threshold=float(force_tol[0]) * ureg.eV / ureg.angstrom,
+                threshold_type='maximum',
+            )
+        )
+
+    return targets

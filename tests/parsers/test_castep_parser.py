@@ -1,8 +1,7 @@
 import pytest
 from nomad.datamodel import EntryArchive
 from nomad.utils import get_logger
-from nomad_simulations.schema_packages.numerical_settings import \
-    NumericalSettings
+from nomad_simulations.schema_packages.basis_set import KMesh, PlaneWaveBasisSet
 from pytest import approx
 
 from nomad_simulation_parsers.parsers.castep.parser import CASTEPParser
@@ -117,11 +116,12 @@ def test_md_outputs():
 def test_md_outputs_total_energy():
     archive = _parse('tests/data/castep/si8-md.castep')
     out0 = archive.data.outputs[0]
-    assert len(out0.total_energies) == 1
-    energy = out0.total_energies[0].value
-    assert energy is not None
+    # MD outputs now have potential and kinetic energies
+    assert len(out0.total_energies) >= 1
+    pot_energy = next(e for e in out0.total_energies if e.type == 'potential')
+    assert pot_energy.value is not None
     # potential_energy for step 0 is -855.462566 eV
-    assert energy.to('eV').magnitude == approx(-855.462566, rel=1e-5)
+    assert pot_energy.value.to('eV').magnitude == approx(-855.462566, rel=1e-5)
 
 
 def test_md_outputs_forces():
@@ -169,16 +169,16 @@ def test_aux_bands_parsed():
 def test_aux_param_cutoff_energy():
     archive = _parse('tests/data/castep/test.castep')
     dft = archive.data.model_method[0]
-    cutoff_settings = [
+    pw_settings = [
         setting
         for setting in dft.numerical_settings
-        if isinstance(setting, NumericalSettings)
-        and isinstance(setting.name, str)
-        and setting.name.startswith('cut_off_energy=')
+        if isinstance(setting, PlaneWaveBasisSet)
     ]
-    assert cutoff_settings
-    assert '500' in cutoff_settings[0].name
-    assert 'eV' in cutoff_settings[0].name
+    assert pw_settings
+    # test.castep mainfile has 500 eV cutoff; test.param may update it
+    assert pw_settings[0].cutoff_energy is not None
+    cutoff_ev = pw_settings[0].cutoff_energy.to('eV').magnitude
+    assert cutoff_ev == approx(500.0, rel=1e-3)
 
 
 def test_aux_md_replaces_outputs_with_trajectory():
@@ -195,3 +195,68 @@ def test_missing_auxiliary_files_do_not_break_base_parsing():
     archive = _parse('tests/data/castep/si8-md.castep')
     # No matching auxiliary files in this directory for si8-md.*, keep base behavior.
     assert len(archive.data.outputs) == 3
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 — Core DFT parity: Fermi energy, K-points, energy types, conv. targets
+# ---------------------------------------------------------------------------
+
+
+def test_fermi_energy_from_scf():
+    """Fermi energy from the last SCF step is stored on ElectronicEigenvalues."""
+    archive = _parse('tests/data/castep/si8-md.castep')
+    out0 = archive.data.outputs[0]
+    eigs = out0.electronic_eigenvalues
+    assert eigs, 'Expected at least one ElectronicEigenvalues entry'
+    fermi = eigs[0].highest_occupied
+    assert fermi is not None
+    fermi_ev = fermi.to('eV').magnitude
+    # si8-md last SCF fermi_energy is 6.407... eV
+    assert fermi_ev == approx(6.407, rel=1e-3)
+
+
+def test_kpoint_grid_from_mainfile():
+    """K-point MP grid from .castep options is stored as KMesh in numerical_settings."""
+    archive = _parse('tests/data/castep/test.castep')
+    dft = archive.data.model_method[0]
+    # Exact KMesh (not PlaneWaveBasisSet subclass)
+    km_settings = [s for s in dft.numerical_settings if type(s) is KMesh]
+    assert km_settings, 'Expected a KMesh in numerical_settings'
+    km = km_settings[0]
+    assert list(km.grid) == [4, 4, 4]
+    assert km.n_points == 32
+
+
+def test_plane_wave_cutoff_from_mainfile():
+    """Plane-wave cutoff from .castep options is stored as PlaneWaveBasisSet."""
+    archive = _parse('tests/data/castep/si8-md.castep')
+    dft = archive.data.model_method[0]
+    pw_settings = [
+        s for s in dft.numerical_settings if isinstance(s, PlaneWaveBasisSet)
+    ]
+    assert pw_settings, 'Expected a PlaneWaveBasisSet in numerical_settings'
+    cutoff_ev = pw_settings[0].cutoff_energy.to('eV').magnitude
+    assert cutoff_ev == approx(150.0, rel=1e-3)
+
+
+def test_energy_types_md():
+    """MD outputs include typed potential and kinetic energies."""
+    archive = _parse('tests/data/castep/si8-md.castep')
+    out0 = archive.data.outputs[0]
+    energy_types = {e.type for e in out0.total_energies}
+    assert 'potential' in energy_types
+    assert 'kinetic' in energy_types
+
+
+def test_convergence_target_on_workflow():
+    """SCF energy convergence tolerance is stored on the SinglePoint workflow method."""
+    archive = _parse('tests/data/castep/test.castep')
+    wf = archive.workflow2
+    assert wf is not None
+    assert wf.method is not None
+    targets = wf.method.convergence_targets
+    assert targets, 'Expected convergence_targets on SinglePoint.method'
+    energy_targets = [t for t in targets if t.m_def.name == 'EnergyConvergenceTarget']
+    assert energy_targets
+    thr_ev = energy_targets[0].threshold.to('eV').magnitude
+    assert thr_ev == approx(0.001, rel=1e-3)
