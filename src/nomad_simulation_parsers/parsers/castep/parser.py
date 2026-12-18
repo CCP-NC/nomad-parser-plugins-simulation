@@ -14,19 +14,34 @@ from .castep_file_parser import CastepArchiveWriter
 _NMR_HEADER_RE = re.compile(
     r'type of calculation\s*:\s*(?:magnetic resonance|magres|nmr)'
     r'|^\s*magres\s+task\s*:',
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE,
 )
-_HEADER_SCAN_BYTES = 65536
+_HEADER_MAX_LINES = 50000
+_PARAMETERS_CLOSE_RE = re.compile(r'^\s*\*{5,}\s*$')
 
 
 def _is_castep_nmr_file(filename: str) -> bool:
-    """Fast header check for whether a .castep file is an NMR/MagRes run."""
+    """Fast header check for whether a .castep file is an NMR/MagRes run.
+
+    Streams line by line so large multi-element OTFG headers are not truncated.
+    Stops at the closing bar of the Parameters block once General Parameters
+    has been seen.
+    """
     try:
         with open(filename, encoding='utf-8', errors='replace') as fh:
-            head = fh.read(_HEADER_SCAN_BYTES)
+            seen_general = False
+            for lineno, line in enumerate(fh):
+                if lineno >= _HEADER_MAX_LINES:
+                    break
+                if _NMR_HEADER_RE.search(line):
+                    return True
+                if 'General Parameters' in line:
+                    seen_general = True
+                elif seen_general and _PARAMETERS_CLOSE_RE.match(line):
+                    break
     except OSError:
         return False
-    return bool(_NMR_HEADER_RE.search(head))
+    return False
 
 
 class CASTEPParser(MatchingParser):
@@ -52,7 +67,13 @@ class CASTEPParser(MatchingParser):
 
         if self.skip_if_magres_present:
             stem, _ = os.path.splitext(filename)
-            if os.path.isfile(f'{stem}.magres') and _is_castep_nmr_file(filename):
+            magres_path = f'{stem}.magres'
+            if (
+                not os.path.islink(filename)
+                and not os.path.islink(magres_path)
+                and os.path.isfile(magres_path)
+                and _is_castep_nmr_file(filename)
+            ):
                 return False
 
         return matched

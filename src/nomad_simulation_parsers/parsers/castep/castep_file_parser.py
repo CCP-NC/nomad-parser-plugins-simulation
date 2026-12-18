@@ -24,7 +24,8 @@ from nomad_simulations.schema_packages.numerical_settings import (
     Pseudopotential,
 )
 from nomad_simulations.schema_packages.outputs import (
-    ElectronicEigenvalues,
+    ChemicalPotential,
+    Enthalpy,
     Outputs,
     SCFSteps,
     TotalEnergy,
@@ -178,10 +179,10 @@ def _build_system(
     if lattice_matrix is None or not positions_dict:
         return None
 
-    sorted_items = sorted(positions_dict.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-    labels = [str(species) for (species, _idx), _frac in sorted_items]
+    # Keep insertion order: it matches the .castep Cell Contents block.
+    labels = [str(species) for (species, _idx) in positions_dict]
     frac_positions = np.array(
-        [_extract_frac_coord(val) for _key, val in sorted_items], dtype=float
+        [_extract_frac_coord(val) for val in positions_dict.values()], dtype=float
     )
     cartesian = frac_positions @ lattice_matrix
 
@@ -287,11 +288,32 @@ def _populate_numerical_settings(
         dft.numerical_settings.append(pp)
 
 
+def _scan_spin_treatment(mainfile: str) -> bool | None:
+    """Return the spin treatment announced in the run header, before the SCF loop."""
+    try:
+        with open(mainfile, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                lowered = line.lower()
+                if 'treating system as non-spin-polarized' in lowered:
+                    return False
+                if (
+                    'treating system as spin-polarized' in lowered
+                    or 'treating system as non-collinear spin' in lowered
+                ):
+                    return True
+                if 'SCF loop' in line:
+                    break
+    except OSError:
+        return None
+    return None
+
+
 def _build_method(
     data: dict[str, Any],
     *,
     is_nmr: bool = False,
     model_system: ModelSystem | None = None,
+    header_spin_polarized: bool | None = None,
 ) -> DFT:
     options = data.get('options', {}) or {}
     xc_opts = options.get('exchange-correlation', {}) or {}
@@ -320,6 +342,8 @@ def _build_method(
         dft.is_spin_polarized = spin_pol
     elif isinstance(spin_pol, str):
         dft.is_spin_polarized = spin_pol.strip().lower() in {'true', 'on', 'yes'}
+    elif header_spin_polarized is not None:
+        dft.is_spin_polarized = header_spin_polarized
 
     _populate_numerical_settings(dft, data, model_system=model_system)
     return dft
@@ -330,9 +354,26 @@ def _forces_to_array(
 ) -> np.ndarray | None:
     if not forces_dict:
         return None
-    sorted_items = sorted(forces_dict.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-    arr = np.array([list(f) for _key, f in sorted_items], dtype=float)
+    # Keep insertion order: it matches the .castep atom order.
+    arr = np.array([list(f) for f in forces_dict.values()], dtype=float)
     return arr
+
+
+_FORCE_BLOCK_KEYS = ('non_descript', 'symmetrised', 'unconstrained', 'constrained')
+
+
+def _latest_force_array(forces: dict[str, Any]) -> np.ndarray | None:
+    """Return the most recent force block, preferring the known block keys."""
+    keys = [*_FORCE_BLOCK_KEYS, *(k for k in forces if k not in _FORCE_BLOCK_KEYS)]
+    for key in keys:
+        blocks = forces.get(key)
+        if blocks:
+            return _forces_to_array(blocks[-1])
+    return None
+
+
+def _first_not_none(*values: Any) -> Any | None:
+    return next((v for v in values if v is not None), None)
 
 
 def _last_fermi_energy(scf_blocks: list[list[dict[str, Any]]]) -> float | None:
@@ -346,6 +387,12 @@ def _last_fermi_energy(scf_blocks: list[list[dict[str, Any]]]) -> float | None:
     if fermi is not None and fermi != 0.0:
         return float(fermi)
     return None
+
+
+def _append_fermi_energy(out: Outputs, scf_blocks: list[list[dict[str, Any]]]) -> None:
+    fermi_ev = _last_fermi_energy(scf_blocks)
+    if fermi_ev is not None:
+        out.chemical_potentials.append(ChemicalPotential(value=fermi_ev * ureg.eV))
 
 
 def _populate_scf_steps(
@@ -380,7 +427,7 @@ def _build_outputs_single(
 
     scf_blocks = data.get('scf', [])
     if scf_blocks:
-        _populate_scf_steps(out, scf_blocks[0])
+        _populate_scf_steps(out, scf_blocks[-1])
 
     energies = data.get('energies', {}) or {}
     free_energies = energies.get('free_energy', [])
@@ -405,28 +452,18 @@ def _build_outputs_single(
         out.total_energies.append(te)
 
     enthalpy = data.get('enthalpy')
-    if not out.total_energies and enthalpy:
-        val = enthalpy[-1] if isinstance(enthalpy, list | tuple) else enthalpy
-        te = TotalEnergy()
-        te.value = float(val) * ureg.eV
-        te.type = 'free'
-        out.total_energies.append(te)
+    if isinstance(enthalpy, list | tuple):
+        enthalpy = enthalpy[-1] if enthalpy else None
+    if enthalpy is not None:
+        out.enthalpies.append(Enthalpy(value=float(enthalpy) * ureg.eV))
 
-    fermi_ev = _last_fermi_energy(scf_blocks)
-    if fermi_ev is not None:
-        ee = ElectronicEigenvalues()
-        ee.value = np.zeros((1, 0)) * ureg.eV
-        ee.highest_occupied = fermi_ev * ureg.eV
-        out.electronic_eigenvalues.append(ee)
+    _append_fermi_energy(out, scf_blocks)
 
-    forces = data.get('forces', {}) or {}
-    non_descript = forces.get('non_descript', [])
-    if non_descript:
-        force_arr = _forces_to_array(non_descript[0])
-        if force_arr is not None:
-            tf = TotalForce()
-            tf.value = (force_arr * ureg.eV / ureg.angstrom).to('N')
-            out.total_forces.append(tf)
+    force_arr = _latest_force_array(data.get('forces', {}) or {})
+    if force_arr is not None:
+        tf = TotalForce()
+        tf.value = (force_arr * ureg.eV / ureg.angstrom).to('N')
+        out.total_forces.append(tf)
 
     return out
 
@@ -459,21 +496,13 @@ def _build_outputs_md_step(
         out.total_energies.append(te)
 
     if scf_block:
-        fermi_ev = _last_fermi_energy([scf_block])
-        if fermi_ev is not None:
-            ee = ElectronicEigenvalues()
-            ee.value = np.zeros((1, 0)) * ureg.eV
-            ee.highest_occupied = fermi_ev * ureg.eV
-            out.electronic_eigenvalues.append(ee)
+        _append_fermi_energy(out, [scf_block])
 
-    md_forces = md_step.get('forces', {}) or {}
-    non_descript = md_forces.get('non_descript', [])
-    if non_descript:
-        force_arr = _forces_to_array(non_descript[0])
-        if force_arr is not None:
-            tf = TotalForce()
-            tf.value = (force_arr * ureg.eV / ureg.angstrom).to('N')
-            out.total_forces.append(tf)
+    force_arr = _latest_force_array(md_step.get('forces', {}) or {})
+    if force_arr is not None:
+        tf = TotalForce()
+        tf.value = (force_arr * ureg.eV / ureg.angstrom).to('N')
+        out.total_forces.append(tf)
 
     return out
 
@@ -508,10 +537,10 @@ def _append_geom_final_config(
         sys_frame.is_representative = False
     simulation.model_system[-1].is_representative = True
 
-    final_e = (
-        final_config.get('final_free_energy')
-        or final_config.get('final_energy')
-        or final_config.get('final_enthalpy')
+    final_e = _first_not_none(
+        final_config.get('final_free_energy'),
+        final_config.get('final_energy'),
+        final_config.get('final_enthalpy'),
     )
     if final_system is not None and (
         not simulation.outputs
@@ -654,6 +683,21 @@ def _build_workflow(
     return None
 
 
+def _has_initial_structure(run: dict[str, Any]) -> bool:
+    return bool(run.get('initial_cell') and run.get('initial_positions'))
+
+
+def _select_run(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the final run of a continuation file that still has its structure."""
+    final = results[-1]
+    if _has_initial_structure(final):
+        return final
+    for run in reversed(results[:-1]):
+        if _has_initial_structure(run):
+            return run
+    return final
+
+
 class CastepArchiveWriter(ArchiveWriter):
     def write_to_archive(self) -> None:
         mainfile, archive = require_archive_inputs(self, 'CASTEP archive writing')
@@ -669,7 +713,7 @@ class CastepArchiveWriter(ArchiveWriter):
             logger.warning('castep_outputs returned no results')
             return
 
-        data = results[0]
+        data = _select_run(results)
         simulation = Simulation()
 
         build_info = data.get('build_info', {}) or {}
@@ -692,7 +736,12 @@ class CastepArchiveWriter(ArchiveWriter):
         )
         is_nmr = _is_nmr_calculation(data, calc_type)
 
-        dft = _build_method(data, is_nmr=is_nmr, model_system=model_system)
+        dft = _build_method(
+            data,
+            is_nmr=is_nmr,
+            model_system=model_system,
+            header_spin_polarized=_scan_spin_treatment(mainfile),
+        )
         simulation.model_method.append(dft)
 
         md_steps = data.get('md', [])
