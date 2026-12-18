@@ -216,6 +216,6 @@ module = ["nomad_file_parser", "nomad_file_parser.*", "nomad_simulations", "noma
 follow_untyped_imports = true
 
 [[tool.mypy.overrides]]
-module = ["MDAnalysis.*", "panedr.*", "scipy.*"]
+module = ["MDAnalysis.*", "panedr.*", "scipy.*", "castep_outputs", "castep_outputs.*"]
 follow_untyped_imports = true
 follow_imports = "silent"

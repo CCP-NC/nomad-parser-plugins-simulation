@@ -2,24 +2,41 @@ import os
 from typing import Any
 
 import numpy as np
-from castep_outputs import (parse_bands_file, parse_cell_param_file,
-                            parse_elastic_file, parse_md_geom_file,
-                            parse_phonon_file)
+from castep_outputs import (
+    parse_bands_file,
+    parse_cell_param_file,
+    parse_elastic_file,
+    parse_md_geom_file,
+    parse_phonon_file,
+)
 from nomad.units import ureg
-from nomad_simulations.schema_packages.basis_set import PlaneWaveBasisSet
+from nomad_file_parser.logging import StructuredLogger
+from nomad_simulations.schema_packages.basis_set import (
+    BasisSetContainer,
+    PlaneWaveBasisSet,
+)
+from nomad_simulations.schema_packages.general import Simulation
 from nomad_simulations.schema_packages.model_method import DFT
-from nomad_simulations.schema_packages.model_system import (AtomsState,
-                                                            ModelSystem)
-from nomad_simulations.schema_packages.outputs import (Outputs, TotalEnergy,
-                                                       TotalForce,
-                                                       TrajectoryOutputs)
+from nomad_simulations.schema_packages.model_system import ModelSystem
+from nomad_simulations.schema_packages.outputs import (
+    Outputs,
+    TotalEnergy,
+    TotalForce,
+    TrajectoryOutputs,
+)
+from nomad_simulations.schema_packages.particle_state import AtomState
 from nomad_simulations.schema_packages.properties import (
-    ElectronicBandStructure, Permittivity, Temperature)
+    ElectronicBandStructure,
+    Permittivity,
+    Temperature,
+)
 from structlog.stdlib import BoundLogger
 
 _EV_TO_INV_CM = 1.239841984e-4
 _AU_TEMP_TO_K = 315775.024804
 _VALUE_UNIT_PAIR_LENGTH = 2
+
+_Logger = StructuredLogger | BoundLogger
 
 
 def _flatten_first(value: Any) -> Any:
@@ -29,20 +46,20 @@ def _flatten_first(value: Any) -> Any:
     return current
 
 
-def _ensure_output(simulation) -> Outputs:
+def _ensure_output(simulation: Simulation) -> Outputs:
     if not simulation.outputs:
         simulation.outputs.append(Outputs())
     return simulation.outputs[0]
 
 
-def _get_primary_dft(simulation) -> DFT | None:
+def _get_primary_dft(simulation: Simulation) -> DFT | None:
     if not simulation.model_method:
         return None
     method = simulation.model_method[0]
     return method if isinstance(method, DFT) else None
 
 
-def _parse_bands(path: str, simulation, logger: BoundLogger) -> None:
+def _parse_bands(path: str, simulation: Simulation, logger: _Logger) -> None:
     bands_info = parse_bands_file(path)
     bands = bands_info.get('bands', [])
     if not bands:
@@ -70,7 +87,7 @@ def _parse_bands(path: str, simulation, logger: BoundLogger) -> None:
         out.electronic_band_structures.append(sec_bs)
 
 
-def _parse_cell(path: str, simulation, logger: BoundLogger) -> None:
+def _parse_cell(path: str, simulation: Simulation, logger: _Logger) -> None:
     data = parse_cell_param_file(path)
     if not data:
         return
@@ -94,12 +111,13 @@ def _parse_cell(path: str, simulation, logger: BoundLogger) -> None:
             model_system.positions = cart * ureg.angstrom
         if model_system.lattice_vectors is None:
             model_system.lattice_vectors = lattice_data * ureg.angstrom
+            model_system.periodic_boundary_conditions = [True, True, True]
         if not model_system.particle_states:
             for label in labels:
-                model_system.particle_states.append(AtomsState(chemical_symbol=label))
+                model_system.particle_states.append(AtomState(chemical_symbol=label))
 
 
-def _parse_param(path: str, simulation, logger: BoundLogger) -> None:
+def _parse_param(path: str, simulation: Simulation, logger: _Logger) -> None:
     data = parse_cell_param_file(path)
     if not data:
         return
@@ -111,102 +129,145 @@ def _parse_param(path: str, simulation, logger: BoundLogger) -> None:
     cutoff = param.get('cut_off_energy')
     if isinstance(cutoff, tuple) and len(cutoff) == _VALUE_UNIT_PAIR_LENGTH:
         value, unit = cutoff
-        # Look for an existing PlaneWaveBasisSet to update, or add a new one.
-        existing_pw = next(
-            (s for s in dft.numerical_settings if isinstance(s, PlaneWaveBasisSet)),
+        existing_container = next(
+            (s for s in dft.numerical_settings if isinstance(s, BasisSetContainer)),
             None,
+        )
+        existing_pw = (
+            next(
+                (
+                    c
+                    for c in existing_container.basis_set_components
+                    if isinstance(c, PlaneWaveBasisSet)
+                ),
+                None,
+            )
+            if existing_container is not None
+            else None
         )
         if existing_pw is not None:
             existing_pw.cutoff_energy = float(value) * ureg(unit)
         else:
             pw = PlaneWaveBasisSet()
             pw.cutoff_energy = float(value) * ureg(unit)
-            dft.numerical_settings.append(pw)
+            if existing_container is None:
+                existing_container = BasisSetContainer()
+                dft.numerical_settings.append(existing_container)
+            existing_container.basis_set_components.append(pw)
 
 
-def _parse_geom(path: str, simulation, logger: BoundLogger) -> None:
+def _build_geom_frame(
+    frame: dict[str, Any],
+    step: int,
+    dft: DFT | None,
+    *,
+    include_particle_states: bool,
+) -> tuple[ModelSystem, TrajectoryOutputs] | None:
+    ions = frame.get('ions', {})
+    if not ions:
+        return None
+
+    sorted_ions = sorted(ions.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    labels = [str(atom_key[0]) for atom_key, _ in sorted_ions]
+    raw_positions = [
+        atom_data.get('position', atom_data.get('R')) for _k, atom_data in sorted_ions
+    ]
+    if any(p is None for p in raw_positions):
+        return None
+    positions = np.array(raw_positions, dtype=float)
+
+    raw_forces = [
+        atom_data.get('force', atom_data.get('F')) for _k, atom_data in sorted_ions
+    ]
+    forces = (
+        np.array(raw_forces, dtype=float)
+        if raw_forces and all(f is not None for f in raw_forces)
+        else np.empty((0, 3), dtype=float)
+    )
+
+    raw_velocities = [
+        atom_data.get('velocity', atom_data.get('V')) for _k, atom_data in sorted_ions
+    ]
+    velocities = (
+        np.array(raw_velocities, dtype=float)
+        if raw_velocities and all(v is not None for v in raw_velocities)
+        else np.empty((0, 3), dtype=float)
+    )
+
+    sec_system = ModelSystem(is_representative=False)
+    if include_particle_states:
+        for label in labels:
+            sec_system.particle_states.append(AtomState(chemical_symbol=label))
+
+    sec_system.positions = positions * ureg.bohr
+    if velocities.size:
+        sec_system.velocities = velocities * (ureg.bohr / ureg.atomic_unit_of_time)
+    lattice = _flatten_first(frame.get('lattice_vectors', []))
+    if lattice:
+        sec_system.lattice_vectors = np.array(lattice, dtype=float) * ureg.bohr
+        sec_system.periodic_boundary_conditions = [True, True, True]
+
+    sec_out = TrajectoryOutputs(step=step, model_system_ref=sec_system)
+    if dft is not None:
+        sec_out.model_method_ref = dft
+
+    time = frame.get('time')
+    if time is not None:
+        sec_out.time = float(time) * ureg.picosecond
+
+    energy_tuple = _flatten_first(frame.get('energy', []))
+    if isinstance(energy_tuple, list | tuple) and energy_tuple:
+        energy = energy_tuple[1] if len(energy_tuple) > 1 else energy_tuple[0]
+        sec_out.total_energies.append(
+            TotalEnergy(value=(float(energy) * ureg.hartree).to('joule'))
+        )
+
+    if forces.size:
+        sec_out.total_forces.append(
+            TotalForce(value=(forces * ureg.hartree / ureg.bohr).to('N'))
+        )
+
+    temperature = _flatten_first(frame.get('temperature', []))
+    if isinstance(temperature, list | tuple) and temperature:
+        sec_out.temperatures.append(
+            Temperature(value=float(temperature[0]) * _AU_TEMP_TO_K * ureg.kelvin)
+        )
+
+    return sec_system, sec_out
+
+
+def _parse_geom(path: str, simulation: Simulation, logger: _Logger) -> None:
     frames = parse_md_geom_file(path)
     if not frames:
         return
 
     dft = _get_primary_dft(simulation)
     simulation.outputs = []
+    has_topology_frame = any(
+        len(s.particle_states) > 0 for s in simulation.model_system
+    )
+
+    for sys_frame in simulation.model_system:
+        sys_frame.is_representative = False
 
     for step, frame in enumerate(frames):
-        ions = frame.get('ions', {})
-        if not ions:
+        include_ps = not has_topology_frame and not simulation.model_system
+        built = _build_geom_frame(
+            frame, step, dft, include_particle_states=include_ps
+        )
+        if built is None:
             continue
-
-        sorted_ions = sorted(ions.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-        labels = [atom_key[0] for atom_key, _ in sorted_ions]
-        positions = np.array(
-            [
-                atom_data.get('position', atom_data.get('R'))
-                for _k, atom_data in sorted_ions
-            ],
-            dtype=float,
-        )
-        forces = np.array(
-            [
-                atom_data.get('force', atom_data.get('F'))
-                for _k, atom_data in sorted_ions
-            ],
-            dtype=float,
-        )
-        velocities = np.array(
-            [
-                atom_data.get('velocity', atom_data.get('V'))
-                for _k, atom_data in sorted_ions
-            ],
-            dtype=float,
-        )
-
-        sec_system = ModelSystem()
-        for label in labels:
-            sec_system.particle_states.append(AtomsState(chemical_symbol=label))
-        sec_system.positions = positions * ureg.bohr
-        sec_system.velocities = velocities * (ureg.bohr / ureg.atomic_unit_of_time)
-        lattice = _flatten_first(frame.get('lattice_vectors', []))
-        if lattice:
-            sec_system.lattice_vectors = np.array(lattice, dtype=float) * ureg.bohr
+        sec_system, sec_out = built
+        if include_ps:
+            has_topology_frame = True
         simulation.model_system.append(sec_system)
-
-        sec_out = TrajectoryOutputs()
-        sec_out.step = step
-        sec_out.model_system_ref = sec_system
-        if dft is not None:
-            sec_out.model_method_ref = dft
-
-        time = frame.get('time')
-        if time is not None:
-            sec_out.time = float(time) * ureg.picosecond
-
-        energy_tuple = _flatten_first(frame.get('energy', []))
-        if isinstance(energy_tuple, list | tuple):
-            energy_values = list(energy_tuple)
-            if energy_values:
-                energy = (
-                    energy_values[1] if len(energy_values) > 1 else energy_values[0]
-                )
-                sec_energy = TotalEnergy()
-                sec_energy.value = (float(energy) * ureg.hartree).to('joule')
-                sec_out.total_energies.append(sec_energy)
-
-        if forces.size:
-            sec_force = TotalForce()
-            sec_force.value = (forces * ureg.hartree / ureg.bohr).to('N')
-            sec_out.total_forces.append(sec_force)
-
-        temperature = _flatten_first(frame.get('temperature', []))
-        if isinstance(temperature, list | tuple) and temperature:
-            sec_temperature = Temperature()
-            sec_temperature.value = float(temperature[0]) * _AU_TEMP_TO_K * ureg.kelvin
-            sec_out.temperatures.append(sec_temperature)
-
         simulation.outputs.append(sec_out)
 
+    if simulation.model_system:
+        simulation.model_system[-1].is_representative = True
 
-def _parse_phonon(path: str, simulation, logger: BoundLogger) -> None:
+
+def _parse_phonon(path: str, simulation: Simulation, logger: _Logger) -> None:
     phonon = parse_phonon_file(path)
     qpts = phonon.get('qpts', [])
     if not qpts:
@@ -224,7 +285,7 @@ def _parse_phonon(path: str, simulation, logger: BoundLogger) -> None:
     out.electronic_band_structures.append(sec_bs)
 
 
-def _parse_elastic(path: str, simulation, logger: BoundLogger) -> None:
+def _parse_elastic(path: str, simulation: Simulation, logger: _Logger) -> None:
     elastic = parse_elastic_file(path)
     out = _ensure_output(simulation)
 
@@ -239,7 +300,9 @@ def _parse_elastic(path: str, simulation, logger: BoundLogger) -> None:
             out.permittivities.append(sec_perm)
 
 
-def parse_auxiliary_files(mainfile: str, simulation, logger: BoundLogger) -> set[str]:
+def parse_auxiliary_files(
+    mainfile: str, simulation: Simulation, logger: _Logger
+) -> set[str]:
     stem, _ = os.path.splitext(mainfile)
     parsed: set[str] = set()
 

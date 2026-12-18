@@ -1,12 +1,256 @@
+from pathlib import Path
+
 import pytest
-from nomad.datamodel import EntryArchive
+from nomad.client import normalize_all
+from nomad.datamodel import EntryArchive, EntryMetadata
 from nomad.utils import get_logger
-from nomad_simulations.schema_packages.basis_set import KMesh, PlaneWaveBasisSet
+from nomad_simulations.schema_packages.basis_set import (
+    BasisSetContainer,
+    PlaneWaveBasisSet,
+)
+from nomad_simulations.schema_packages.numerical_settings import (
+    KSpace,
+    Pseudopotential,
+)
 from pytest import approx
 
 from nomad_simulation_parsers.parsers.castep.parser import CASTEPParser
+from tests.parsers.common import assert_identity_populated_once
 
 LOGGER = get_logger(__name__)
+
+_NMR_CASTEP_TEMPLATE = """\
+ +-------------------------------------------------+
+ |                                                 |
+ |      CCC   AA    SSS  TTTTT  EEEEE  PPPP        |
+ |     C     A  A  S       T    E      P   P       |
+ |     C     AAAA   SS     T    EEE    PPPP        |
+ |     C     A  A     S    T    E      P           |
+ |      CCC  A  A  SSS     T    EEEEE  P           |
+ |                                                 |
+ +-------------------------------------------------+
+ |                                                 |
+ | Welcome to Academic Release CASTEP version 24.1 |
+ | Ab Initio Total Energy Program                  |
+ |                                                 |
+ +-------------------------------------------------+
+
+ ***************************** General Parameters ******************************
+  
+ type of calculation                            : magnetic resonance
+  
+ *********************** Exchange-Correlation Parameters ***********************
+  
+ using functional                               : Perdew Burke Ernzerhof
+  
+ **************************** Basis Set Parameters *****************************
+  
+ plane wave basis set cut-off                   :   600.0000   eV
+  
+ **************************** Electronic Parameters ****************************
+  
+ spin polarized                                 : false
+  
+ ********************* Electronic Minimization Parameters **********************
+  
+ total energy / atom convergence tol.           : 0.1000E-05   eV
+  
+ ********************** Magnetic Resonance Parameters **************************
+  
+ magres task                                    : NMR
+  
+ *******************************************************************************
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.4300000     0.0000000     0.0000000      1.1571244   0.0000000   0.0000000
+     0.0000000     5.4300000     0.0000000      0.0000000   1.1571244   0.0000000
+     0.0000000     0.0000000     5.4300000      0.0000000   0.0000000   1.1571244
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.430000          alpha =   90.000000
+                    b =      5.430000          beta  =   90.000000
+                    c =      5.430000          gamma =   90.000000
+
+                       Current cell volume =           160.103007       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+                         Total number of ions in cell =    2
+                      Total number of species in cell =    1
+
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.250000   0.250000   0.250000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+                   Mass of species in AMU
+                         Si   28.0855000
+
+ Files used for pseudopotentials:
+     Si  2|1.8|5|6|7|30:31:32
+
+                           -------------------------------
+                              k-Points For BZ Sampling
+                           -------------------------------
+                       MP grid size for SCF calculation is  4  4  4
+                            with an offset of   0.000  0.000  0.000
+                       Number of kpoints used =            32
+
+------------------------------------------------------------------------ <-- SCF
+SCF loop      Energy           Fermi           Energy gain       Timer   <-- SCF
+                               energy          per atom          (sec)   <-- SCF
+------------------------------------------------------------------------ <-- SCF
+Initial  -1.00000000E+002                  0.00000000E+000       0.10    <-- SCF
+     1   -1.05000000E+002  5.12000000E+000 2.50000000E+000       0.20    <-- SCF
+     2   -1.05500000E+002  5.12500000E+000 2.50000000E-001       0.30    <-- SCF
+------------------------------------------------------------------------ <-- SCF
+
+Final energy, E             =  -105.500000     eV
+Final free energy (E-TS)    =  -105.500000     eV
+"""
+
+_GEOMOPT_CASTEP_TEMPLATE = """\
+ +-------------------------------------------------+
+ |                                                 |
+ |      CCC   AA    SSS  TTTTT  EEEEE  PPPP        |
+ |     C     A  A  S       T    E      P   P       |
+ |     C     AAAA   SS     T    EEE    PPPP        |
+ |     C     A  A     S    T    E      P           |
+ |      CCC  A  A  SSS     T    EEEEE  P           |
+ |                                                 |
+ +-------------------------------------------------+
+ |                                                 |
+ | Welcome to Academic Release CASTEP version 24.1 |
+ | Ab Initio Total Energy Program                  |
+ |                                                 |
+ +-------------------------------------------------+
+
+ ***************************** General Parameters ******************************
+  
+ type of calculation                            : geometry optimization
+  
+ *********************** Exchange-Correlation Parameters ***********************
+  
+ using functional                               : Perdew Burke Ernzerhof
+  
+ **************************** Basis Set Parameters *****************************
+  
+ plane wave basis set cut-off                   :   600.0000   eV
+  
+ ********************* Geometry Optimization Parameters ************************
+  
+ optimization method                            : BFGS
+ energy convergence tolerance                   : 0.1000E-04   eV
+ max force convergence tolerance                : 0.5000E-01   eV/A
+  
+ *******************************************************************************
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.5000000     0.0000000     0.0000000      1.1423973   0.0000000   0.0000000
+     0.0000000     5.5000000     0.0000000      0.0000000   1.1423973   0.0000000
+     0.0000000     0.0000000     5.5000000      0.0000000   0.0000000   1.1423973
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.500000          alpha =   90.000000
+                    b =      5.500000          beta  =   90.000000
+                    c =      5.500000          gamma =   90.000000
+
+                       Current cell volume =           166.375000       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+                         Total number of ions in cell =    2
+                      Total number of species in cell =    1
+
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.260000   0.260000   0.260000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+BFGS: finished iteration     0 with enthalpy= -1.04000000E+002 eV
+
+Starting BFGS iteration          1 ...
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.4300000     0.0000000     0.0000000      1.1571244   0.0000000   0.0000000
+     0.0000000     5.4300000     0.0000000      0.0000000   1.1571244   0.0000000
+     0.0000000     0.0000000     5.4300000      0.0000000   0.0000000   1.1571244
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.430000          alpha =   90.000000
+                    b =      5.430000          beta  =   90.000000
+                    c =      5.430000          gamma =   90.000000
+
+                       Current cell volume =           160.103007       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.250000   0.250000   0.250000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+Final energy, E             =  -105.500000     eV
+Final free energy (E-TS)    =  -105.500000     eV
+BFGS: finished iteration     1 with enthalpy= -1.05500000E+002 eV
+Finished BFGS
+
+BFGS: Geometry optimization completed successfully.
+
+===========================
+BFGS: Final Configuration:
+===========================
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.4300000     0.0000000     0.0000000      1.1571244   0.0000000   0.0000000
+     0.0000000     5.4300000     0.0000000      0.0000000   1.1571244   0.0000000
+     0.0000000     0.0000000     5.4300000      0.0000000   0.0000000   1.1571244
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.430000          alpha =   90.000000
+                    b =      5.430000          beta  =   90.000000
+                    c =      5.430000          gamma =   90.000000
+
+                       Current cell volume =           160.103007       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.250000   0.250000   0.250000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+BFGS: Final Energy = -105.500000 eV
+BFGS: Final Free Energy (E-TS) = -105.500000 eV
+"""
 
 
 @pytest.fixture
@@ -16,9 +260,26 @@ def parser():
 
 def _parse(mainfile: str) -> EntryArchive:
     p = CASTEPParser()
-    archive = EntryArchive()
+    archive = EntryArchive(metadata=EntryMetadata(mainfile=mainfile))
     p.parse(mainfile, archive, LOGGER)
     return archive
+
+
+def _get_plane_wave_settings(dft) -> list[PlaneWaveBasisSet]:
+    containers = [
+        s for s in dft.numerical_settings if isinstance(s, BasisSetContainer)
+    ]
+    return [
+        c
+        for container in containers
+        for c in container.basis_set_components
+        if isinstance(c, PlaneWaveBasisSet)
+    ]
+
+
+def _get_k_meshes(dft):
+    kspaces = [s for s in dft.numerical_settings if isinstance(s, KSpace)]
+    return [km for ks in kspaces for km in ks.k_mesh]
 
 
 # ---------------------------------------------------------------------------
@@ -26,11 +287,13 @@ def _parse(mainfile: str) -> EntryArchive:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_structure_only_parses():
     archive = _parse('tests/data/castep/test.castep')
     assert archive.data is not None
 
 
+@pytest.mark.integration
 def test_structure_only_program():
     archive = _parse('tests/data/castep/test.castep')
     program = archive.data.program
@@ -39,25 +302,24 @@ def test_structure_only_program():
     assert program.version is not None
 
 
+@pytest.mark.integration
 def test_structure_only_model_system():
     archive = _parse('tests/data/castep/test.castep')
     systems = archive.data.model_system
     assert len(systems) >= 1
     sys0 = systems[0]
-    # Mn system has 20 atoms
     assert len(sys0.particle_states) == 20
     assert all(ps.chemical_symbol == 'Mn' for ps in sys0.particle_states)
-    # Positions should be set
     assert sys0.positions is not None
     assert sys0.positions.shape == (20, 3)
-    # Representation with lattice vectors
-    assert len(sys0.representations) == 1
-    assert sys0.representations[0].lattice_vectors is not None
+    assert sys0.lattice_vectors is not None
+    assert list(sys0.periodic_boundary_conditions) == [True, True, True]
+    assert_identity_populated_once(archive, topology_index=0)
 
 
+@pytest.mark.integration
 def test_structure_only_workflow():
     archive = _parse('tests/data/castep/test.castep')
-    # test.castep has no 'type of calculation' in options → defaults to SinglePoint
     assert archive.workflow2 is not None
 
 
@@ -66,11 +328,13 @@ def test_structure_only_workflow():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_md_parses():
     archive = _parse('tests/data/castep/si8-md.castep')
     assert archive.data is not None
 
 
+@pytest.mark.integration
 def test_md_program():
     archive = _parse('tests/data/castep/si8-md.castep')
     program = archive.data.program
@@ -78,6 +342,7 @@ def test_md_program():
     assert program.version == '25.1'
 
 
+@pytest.mark.integration
 def test_md_model_system():
     archive = _parse('tests/data/castep/si8-md.castep')
     systems = archive.data.model_system
@@ -87,12 +352,13 @@ def test_md_model_system():
     assert all(ps.chemical_symbol == 'Si' for ps in sys0.particle_states)
     assert sys0.positions is not None
     assert sys0.positions.shape == (8, 3)
-    # Lattice should be cubic ~5.43 Å
-    lv = sys0.representations[0].lattice_vectors
+    lv = sys0.lattice_vectors
     assert lv is not None
     assert lv[0][0].to('angstrom').magnitude == approx(5.43, rel=1e-3)
+    assert list(sys0.periodic_boundary_conditions) == [True, True, True]
 
 
+@pytest.mark.integration
 def test_md_method_xc():
     archive = _parse('tests/data/castep/si8-md.castep')
     methods = archive.data.model_method
@@ -101,29 +367,28 @@ def test_md_method_xc():
     assert dft.xc is not None
     components = dft.xc.components
     assert len(components) >= 1
-    # LDA ('Perdew-Zunger Local Density Approximation')
     labels = {c.canonical_label for c in components}
-    assert 'LDA_X_PZ' in labels or 'LDA_C_PZ' in labels
+    assert 'XC_LDA_X' in labels or 'XC_LDA_C_PZ' in labels
 
 
+@pytest.mark.integration
 def test_md_outputs():
     archive = _parse('tests/data/castep/si8-md.castep')
     outputs = archive.data.outputs
-    # si8-md has 3 MD steps → 3 outputs
     assert len(outputs) == 3
 
 
+@pytest.mark.integration
 def test_md_outputs_total_energy():
     archive = _parse('tests/data/castep/si8-md.castep')
     out0 = archive.data.outputs[0]
-    # MD outputs now have potential and kinetic energies
     assert len(out0.total_energies) >= 1
     pot_energy = next(e for e in out0.total_energies if e.type == 'potential')
     assert pot_energy.value is not None
-    # potential_energy for step 0 is -855.462566 eV
     assert pot_energy.value.to('eV').magnitude == approx(-855.462566, rel=1e-5)
 
 
+@pytest.mark.integration
 def test_md_outputs_forces():
     archive = _parse('tests/data/castep/si8-md.castep')
     out0 = archive.data.outputs[0]
@@ -133,18 +398,18 @@ def test_md_outputs_forces():
     assert forces.shape == (8, 3)
 
 
+@pytest.mark.integration
 def test_md_outputs_scf_steps():
     archive = _parse('tests/data/castep/si8-md.castep')
-    # First output may have SCF steps (from the initial scf block)
     out0 = archive.data.outputs[0]
     if out0.scf_steps is not None:
         scf = out0.scf_steps
         assert scf.energies_total is not None
         assert len(scf.energies_total) > 0
-        # Energies should be negative (eV range for Si8)
         assert scf.energies_total[-1].to('eV').magnitude < 0.0
 
 
+@pytest.mark.integration
 def test_md_workflow():
     archive = _parse('tests/data/castep/si8-md.castep')
     assert archive.workflow2 is not None
@@ -156,6 +421,7 @@ def test_md_workflow():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_aux_bands_parsed():
     archive = _parse('tests/data/castep/test.castep')
     out0 = archive.data.outputs[0]
@@ -166,44 +432,42 @@ def test_aux_bands_parsed():
     assert bs.value.shape[1] >= 1
 
 
+@pytest.mark.integration
 def test_aux_param_cutoff_energy():
     archive = _parse('tests/data/castep/test.castep')
     dft = archive.data.model_method[0]
-    pw_settings = [
-        setting
-        for setting in dft.numerical_settings
-        if isinstance(setting, PlaneWaveBasisSet)
-    ]
+    pw_settings = _get_plane_wave_settings(dft)
     assert pw_settings
-    # test.castep mainfile has 500 eV cutoff; test.param may update it
     assert pw_settings[0].cutoff_energy is not None
     cutoff_ev = pw_settings[0].cutoff_energy.to('eV').magnitude
     assert cutoff_ev == approx(500.0, rel=1e-3)
 
 
+@pytest.mark.integration
 def test_aux_md_replaces_outputs_with_trajectory():
     archive = _parse('tests/data/castep/test.castep')
-    # test.md contains two frames; these should replace sparse .castep outputs.
     assert len(archive.data.outputs) == 2
     out0 = archive.data.outputs[0]
     assert out0.model_system_ref is not None
     assert out0.model_system_ref.positions is not None
     assert out0.model_system_ref.positions.shape[1] == 3
+    assert_identity_populated_once(archive, topology_index=0)
+    assert archive.data.model_system[-1].is_representative is True
 
 
+@pytest.mark.integration
 def test_missing_auxiliary_files_do_not_break_base_parsing():
     archive = _parse('tests/data/castep/si8-md.castep')
-    # No matching auxiliary files in this directory for si8-md.*, keep base behavior.
     assert len(archive.data.outputs) == 3
 
 
 # ---------------------------------------------------------------------------
-# Phase 1 — Core DFT parity: Fermi energy, K-points, energy types, conv. targets
+# Core DFT parity: Fermi energy, K-points, energy types, conv. targets
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_fermi_energy_from_scf():
-    """Fermi energy from the last SCF step is stored on ElectronicEigenvalues."""
     archive = _parse('tests/data/castep/si8-md.castep')
     out0 = archive.data.outputs[0]
     eigs = out0.electronic_eigenvalues
@@ -211,36 +475,32 @@ def test_fermi_energy_from_scf():
     fermi = eigs[0].highest_occupied
     assert fermi is not None
     fermi_ev = fermi.to('eV').magnitude
-    # si8-md last SCF fermi_energy is 6.407... eV
     assert fermi_ev == approx(6.407, rel=1e-3)
 
 
+@pytest.mark.integration
 def test_kpoint_grid_from_mainfile():
-    """K-point MP grid from .castep options is stored as KMesh in numerical_settings."""
     archive = _parse('tests/data/castep/test.castep')
     dft = archive.data.model_method[0]
-    # Exact KMesh (not PlaneWaveBasisSet subclass)
-    km_settings = [s for s in dft.numerical_settings if type(s) is KMesh]
+    km_settings = _get_k_meshes(dft)
     assert km_settings, 'Expected a KMesh in numerical_settings'
     km = km_settings[0]
     assert list(km.grid) == [4, 4, 4]
     assert km.n_points == 32
 
 
+@pytest.mark.integration
 def test_plane_wave_cutoff_from_mainfile():
-    """Plane-wave cutoff from .castep options is stored as PlaneWaveBasisSet."""
     archive = _parse('tests/data/castep/si8-md.castep')
     dft = archive.data.model_method[0]
-    pw_settings = [
-        s for s in dft.numerical_settings if isinstance(s, PlaneWaveBasisSet)
-    ]
+    pw_settings = _get_plane_wave_settings(dft)
     assert pw_settings, 'Expected a PlaneWaveBasisSet in numerical_settings'
     cutoff_ev = pw_settings[0].cutoff_energy.to('eV').magnitude
     assert cutoff_ev == approx(150.0, rel=1e-3)
 
 
+@pytest.mark.integration
 def test_energy_types_md():
-    """MD outputs include typed potential and kinetic energies."""
     archive = _parse('tests/data/castep/si8-md.castep')
     out0 = archive.data.outputs[0]
     energy_types = {e.type for e in out0.total_energies}
@@ -248,8 +508,8 @@ def test_energy_types_md():
     assert 'kinetic' in energy_types
 
 
+@pytest.mark.integration
 def test_convergence_target_on_workflow():
-    """SCF energy convergence tolerance is stored on the SinglePoint workflow method."""
     archive = _parse('tests/data/castep/test.castep')
     wf = archive.workflow2
     assert wf is not None
@@ -260,3 +520,75 @@ def test_convergence_target_on_workflow():
     assert energy_targets
     thr_ev = energy_targets[0].threshold.to('eV').magnitude
     assert thr_ev == approx(0.001, rel=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# NMR / MagRes task (provenance + NMR tag) and Geometry Optimization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.pipeline
+def test_nmr_task_provenance_and_tag(tmp_path: Path):
+    castep_file = tmp_path / 'si_nmr.castep'
+    castep_file.write_text(_NMR_CASTEP_TEMPLATE, encoding='utf-8')
+
+    archive = _parse(str(castep_file))
+    normalize_all(archive)
+    errors, warnings = archive.m_validate()
+    assert errors == []
+    assert warnings == []
+
+    assert archive.data.program.name == 'CASTEP'
+    assert archive.data.program.version == '24.1'
+
+    dft = archive.data.model_method[0]
+    assert dft.type == 'NMR'
+    assert dft.name == 'NMR'
+    assert dft.is_spin_polarized is False
+    assert dft.xc.functional_key == 'PBE'
+
+    pw_settings = _get_plane_wave_settings(dft)
+    assert pw_settings[0].cutoff_energy.to('eV').magnitude == approx(600.0)
+
+    km_settings = _get_k_meshes(dft)
+    assert list(km_settings[0].grid) == [4, 4, 4]
+    assert km_settings[0].n_points == 32
+
+    pp_settings = [s for s in dft.numerical_settings if isinstance(s, Pseudopotential)]
+    assert len(pp_settings) == 1
+    assert pp_settings[0].name == '2|1.8|5|6|7|30:31:32'
+    assert {ps.chemical_symbol for ps in pp_settings[0].species_scope} == {'Si'}
+
+    assert archive.workflow2 is not None
+    assert archive.workflow2.m_def.name == 'SinglePoint'
+    assert archive.workflow2.name == 'NMR'
+    assert archive.data.outputs[0].total_energies[0].value.to('eV').magnitude == approx(
+        -105.5
+    )
+
+
+@pytest.mark.pipeline
+def test_geom_opt_multiframe_and_final_configuration(tmp_path: Path):
+    castep_file = tmp_path / 'si_opt.castep'
+    castep_file.write_text(_GEOMOPT_CASTEP_TEMPLATE, encoding='utf-8')
+
+    archive = _parse(str(castep_file))
+    normalize_all(archive)
+    errors, warnings = archive.m_validate()
+    assert errors == []
+    assert warnings == []
+
+    systems = archive.data.model_system
+    assert len(systems) >= 2
+    assert_identity_populated_once(archive, topology_index=0)
+    assert systems[0].is_representative is False
+    assert systems[-1].is_representative is True
+    assert systems[0].lattice_vectors[0][0].to('angstrom').magnitude == approx(5.50)
+    assert systems[-1].lattice_vectors[0][0].to('angstrom').magnitude == approx(5.43)
+
+    wf = archive.workflow2
+    assert wf is not None
+    assert wf.m_def.name == 'GeometryOptimization'
+    assert wf.method.optimization_method == 'BFGS'
+    assert wf.results.is_converged is True
+    assert wf.results.n_steps >= 2
