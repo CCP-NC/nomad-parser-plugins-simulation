@@ -727,3 +727,31 @@ class CastepArchiveWriter(ArchiveWriter):
         )
         if wf is not None:
             archive.workflow2 = wf
+
+
+def parse_castep_nmr_provenance(
+    mainfile: str, logger: Any = None
+) -> tuple[Simulation, SinglePoint | None, bool] | None:
+    """Parse a companion CASTEP `.castep` file into a `Simulation` and return
+    `(simulation, workflow, is_nmr)` for merging into a combined NMR entry."""
+    from nomad.datamodel import EntryArchive  # noqa: PLC0415
+
+    from nomad_simulation_parsers.parsers.utils.logging import (  # noqa: PLC0415
+        as_structured_logger,
+    )
+
+    scratch = EntryArchive()
+    writer = CastepArchiveWriter()
+    writer.write(mainfile, scratch, as_structured_logger(logger), {})
+    sim = scratch.data
+    if not isinstance(sim, Simulation):
+        return None
+    wf = scratch.workflow2 if isinstance(scratch.workflow2, SinglePoint) else None
+    is_nmr = bool(
+        (wf is not None and wf.name == 'NMR')
+        or any(
+            getattr(m, 'type', None) == 'NMR' or getattr(m, 'name', None) == 'NMR'
+            for m in (sim.model_method or [])
+        )
+    )
+    return sim, wf, is_nmr

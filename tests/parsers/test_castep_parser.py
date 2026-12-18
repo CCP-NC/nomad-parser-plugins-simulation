@@ -592,3 +592,70 @@ def test_geom_opt_multiframe_and_final_configuration(tmp_path: Path):
     assert wf.method.optimization_method == 'BFGS'
     assert wf.results.is_converged is True
     assert wf.results.n_steps >= 2
+
+
+@pytest.mark.unit
+def test_skip_if_magres_present_only_skips_nmr_with_sibling_magres(tmp_path: Path):
+    nmr_file = tmp_path / 'si.castep'
+    nmr_file.write_text(_NMR_CASTEP_TEMPLATE, encoding='utf-8')
+    magres_file = tmp_path / 'si.magres'
+    magres_file.write_text('#$magres-abinitio-v1.0\n', encoding='utf-8')
+
+    opt_file = tmp_path / 'opt.castep'
+    opt_file.write_text(_GEOMOPT_CASTEP_TEMPLATE, encoding='utf-8')
+    opt_magres = tmp_path / 'opt.magres'
+    opt_magres.write_text('#$magres-abinitio-v1.0\n', encoding='utf-8')
+
+    nmr_bytes = _NMR_CASTEP_TEMPLATE.encode('utf-8')
+    opt_bytes = _GEOMOPT_CASTEP_TEMPLATE.encode('utf-8')
+
+    default_parser = CASTEPParser(
+        mainfile_contents_re=(
+            r'\|\s*Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP'
+        ),
+        mainfile_name_re=r'.*\.castep$',
+    )
+    skip_parser = CASTEPParser(
+        skip_if_magres_present=True,
+        mainfile_contents_re=(
+            r'\|\s*Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP'
+        ),
+        mainfile_name_re=r'.*\.castep$',
+    )
+
+    # Default upstream mode always matches
+    assert default_parser.is_mainfile(
+        str(nmr_file), 'text/plain', nmr_bytes, _NMR_CASTEP_TEMPLATE
+    )
+    # With skip_if_magres_present=True: NMR .castep + sibling .magres is skipped
+    assert not skip_parser.is_mainfile(
+        str(nmr_file), 'text/plain', nmr_bytes, _NMR_CASTEP_TEMPLATE
+    )
+    # GeomOpt .castep is NEVER skipped even if a same-stem .magres exists
+    assert skip_parser.is_mainfile(
+        str(opt_file), 'text/plain', opt_bytes, _GEOMOPT_CASTEP_TEMPLATE
+    )
+    # Removing sibling .magres makes NMR .castep match again
+    magres_file.unlink()
+    assert skip_parser.is_mainfile(
+        str(nmr_file), 'text/plain', nmr_bytes, _NMR_CASTEP_TEMPLATE
+    )
+
+
+@pytest.mark.integration
+def test_parse_castep_nmr_provenance_helper(tmp_path: Path):
+    from nomad_simulation_parsers.parsers.castep.castep_file_parser import (  # noqa: PLC0415
+        parse_castep_nmr_provenance,
+    )
+
+    castep_file = tmp_path / 'si.castep'
+    castep_file.write_text(_NMR_CASTEP_TEMPLATE, encoding='utf-8')
+    res = parse_castep_nmr_provenance(str(castep_file), LOGGER)
+    assert res is not None
+    sim, wf, is_nmr = res
+    assert is_nmr is True
+    assert wf is not None
+    assert wf.name == 'NMR'
+    assert sim.program.version == '24.1'
+    assert len(sim.outputs) == 1
+    assert sim.outputs[0].scf_steps is not None

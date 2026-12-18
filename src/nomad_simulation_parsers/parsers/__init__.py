@@ -35,6 +35,18 @@ class Wannier90ParserEntryPoint(EntryPoint):
     )
 
 
+class CASTEPParserEntryPoint(EntryPoint):
+    skip_if_magres_present: bool = Field(
+        False,
+        description=(
+            'When True, skip creating a separate entry for an NMR/MagRes '
+            '.castep file that has a companion <stem>.magres file in the same '
+            'directory (for Oasis distributions that merge .castep provenance '
+            'into the .magres entry).'
+        ),
+    )
+
+
 class FHIAimsParserEntryPoint(EntryPoint):
     line_parsing: bool = Field(
         False,
@@ -273,7 +285,7 @@ wannier90_parser = Wannier90ParserEntryPoint(
     code_category='Atomistic code',
 )
 
-castep_parser = EntryPoint(
+castep_parser = CASTEPParserEntryPoint(
     name='parsers/castep',
     aliases=['parsers/castep'],
     description='NOMAD parser for CASTEP.',
